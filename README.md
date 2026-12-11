@@ -1,12 +1,51 @@
 # Spectre GIP
 
-Spectre GIP connects a Spectre Stack to versioned GIP capabilities. The host chooses the service, installs a scoped tool and supplies a caller gateway per authenticated subject. Spectre GAM governs submission. ExGIP signs the proposal, enforces the caller gateway's disclosure policy and verifies the remote observations. The recipient applies its own policy before execution.
+Spectre GIP lets a Spectre agent ask another service to do a specific job. In the example, Alpha needs one unit of capacity and Beta manages the available units. Alpha asks for `sample-unit`. Beta decides whether it can allocate it and signs the result.
 
-This library requires Spectre `0.5.0`, Elixir 1.19 or later and the ExGIP `feat/governed-service-interface` branch. Its Mix project defaults to a sibling `../ex_gip` checkout. Set `SPECTRE_GIP_EX_GIP_PATH` to use another local checkout. In a consuming app, pin the corresponding ExGIP revision with a top-level dependency override.
+A **Service Card** is a public list of the jobs Beta offers. A **capability** is one job on that list, such as `allocation.request@1.0`. **GAM** is the part of Spectre that asks the person using Alpha for permission to send the request. **GIP** carries the signed request and answers. The signature lets Alpha verify that each answer came from Beta and belongs to the right request.
 
-## Discover and provision a service
+## Run your first request
 
-Use the remote Service Card to select a native carrier and obtain contracts. Pin the expected identity and the authority allowed to receive signed packets. These settings are host configuration.
+Put `spectre_gip` and `ex_gip` in the same parent directory. Use the `feat/governed-service-interface` branch of ExGIP and Elixir 1.19 or later. This project pins Spectre `0.5.0`. Set `SPECTRE_GIP_EX_GIP_PATH` if your ExGIP checkout lives elsewhere.
+
+From the `spectre_gip` directory, run the example.
+
+```sh
+mix deps.get
+mix run examples/first_request.exs
+```
+
+The example starts both gateways and an HTTPS listener on a temporary local port. It creates a certificate and signing keys for the example and uses in-memory journals. Commands use Spectre's regex router, so the example works without an API key or a language model. The script confirms the GAM prompt automatically after checking that Beta's journal is empty for this request.
+
+1. **Find a job.** Alpha downloads Beta's Service Card, manifest and schemas over HTTPS. The card gives Alpha the address and version. The manifest and schemas describe what it can send and what it can expect back.
+2. **Ask before sending.** GAM shows the exact destination, purpose, relationship and unit. The script plays the operator and confirms the proposal. Alpha's gateway checks what it may share and signs the request.
+3. **Keep the receipt.** Beta verifies the signature and records the request. The signed `received` status means that Beta has registered it.
+4. **Give Beta its own decision.** The example supplies evidence and records approval at Beta. Beta checks the relationship and its policy, then allocates the unit.
+5. **Come back for the answer.** A supervised Spectre Activity looks up the same `request_ref`, `example`. Alpha verifies the sequence and signature before showing the allocation.
+
+The last line includes this result.
+
+```json
+{"output":{"allocation_ref":"ref-sample-unit"},"sequence":3,"status":"completed"}
+```
+
+The [script](examples/first_request.exs) shows the whole sequence. The [sample Stack](examples/support/stack.ex) turns the example commands into tool calls. The [receiver policy](examples/support/domain.ex) checks which parties may communicate and records the allocation. The [local listener](examples/support/listener.ex) serves the contracts and hands signed packets to ExGIP.
+
+Run the same example with the refusal option to see what the operator can stop at the GAM prompt.
+
+```sh
+mix run examples/first_request.exs --reject
+```
+
+The final line reports the refusal after the script checks that both journals have no record of the request.
+
+## Use the same pattern in an app
+
+The host chooses the peer, installs a scoped tool and supplies a caller gateway for each authenticated subject. In the host application's dependencies, pin the ExGIP revision with a top-level dependency override.
+
+### Discover and provision a service
+
+Start with an origin you trust. Pin `peer` to the identity that may receive GIP proposals and `origin` to the HTTPS address that may receive their bytes. Use `from`, `purpose` and `relation` from your own service configuration.
 
 ```elixir
 alias SpectreGIP.Discovery
@@ -27,7 +66,7 @@ alias SpectreGIP.Discovery
 
 Review and pin `route.manifests` and `route.payload_schemas` in the ExGIP caller gateway. The host provisions the peer's signing key separately and supplies its own disclosure policy. `route.transport` uses the first compatible HTTPS or secure WebSocket entry at the approved origin, in card order. [ExGIP](https://github.com/elchemista/ex_gip)
 
-## Install the package
+### Install the package
 
 Use the verified `route.stack` values in your Stack installation. This scopes the package to one peer and capability version. Other routes can have their own Stacks.
 
@@ -71,7 +110,7 @@ client = ExGIP.Client.new(caller_gateway, route.transport)
   )
 ```
 
-## Submit and resume
+### Submit and resume
 
 From a Spectre Server callback, supply the application input, a stable local `request_ref` and a UTC deadline. Present the GAM confirmation to the authenticated operator when the configured policy requires it.
 
@@ -91,13 +130,27 @@ call_tool(ctx, {:gip, :observe}, %{request_ref: "allocation-57"}, on_result: :ob
 
 `SpectreGIP.Observer` can pull the same projection in a supervised Activity with only the observation tool. The host controls when to poll again. Local transport uncertainty can be resolved by observing the original request. A receiver's signed `uncertain` state represents an effect awaiting reconciliation. [GIP lifecycle](https://github.com/elchemista/gip/blob/main/SPECIFICATION.md#5-observable-lifecycle)
 
-## Verify
+### What to do with each status
+
+| Status | What happened | What Alpha can do |
+| --- | --- | --- |
+| `received` | Beta registered the proposal | Save the local reference and observe it again later |
+| `awaiting_approval` or `needs_information` | Beta is waiting for consent or evidence | Give Beta time or follow its evidence procedure |
+| `completed` | Beta ran the job and supplied a verified result | Read `output` and continue the agent's work |
+| An ambiguous delivery | The local transport lost its reply | Observe the same reference or retry the original proposal |
+
+## Verify the library and example
 
 ```sh
 mix deps.get
+mix run examples/first_request.exs
+mix run examples/first_request.exs --reject
 mix format --check-formatted
 mix test --warnings-as-errors
 mix credo --strict
+mix dialyzer
 ```
 
 The tests use real Spectre servers, managed GAM and signed ExGIP gateways. They cover consent, local disclosure, peer refusal, subject isolation, idempotency, lost acknowledgements and verified observations across HTTPS and secure WebSocket.
+
+Credo checks the library, tests and example source for style, complexity and common mistakes. Dialyzer checks the compiled Elixir library for type inconsistencies. Dialyxir builds a cache of dependency types on its first run so subsequent checks can reuse it. [Credo overview](https://hexdocs.pm/credo/overview.html) · [Dialyxir task](https://hexdocs.pm/dialyxir/Mix.Tasks.Dialyzer.html)

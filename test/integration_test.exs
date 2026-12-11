@@ -4,9 +4,9 @@ defmodule SpectreGIP.IntegrationTest do
   alias ExGIP.{Client, Request, Transport}
   alias ExGIP.Service.Card
   alias Spectre.Server
+  alias SpectreGIP.Demo.Domain, as: Example
   alias SpectreGIP.Demo.Session
   alias SpectreGIP.Discovery
-  alias SpectreGIP.TestDomain, as: Example
   alias SpectreGIP.Tool
 
   @alpha "https://alpha.example"

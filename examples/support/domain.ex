@@ -1,5 +1,5 @@
-defmodule SpectreGIP.TestDomain do
-  @moduledoc false
+defmodule SpectreGIP.Demo.Domain do
+  @moduledoc "Defines the sample service, relationship and receiver policy."
   @behaviour ExGIP.Governance
   @alpha "https://alpha.example"
   @beta "https://beta.example"

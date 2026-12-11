@@ -1,1 +1,1 @@
-[inputs: ["mix.exs", "{lib,test}/**/*.{ex,exs}"]]
+[inputs: ["mix.exs", ".credo.exs", "{examples,lib,test}/**/*.{ex,exs}"]]
