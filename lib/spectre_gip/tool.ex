@@ -13,11 +13,19 @@ defmodule SpectreGIP.Tool do
   alias ExGIP.{Client, Handle, Request, Wire}
   alias Spectre.Stack.Runtime
 
+  @typedoc "Portable arguments prepared for a Spectre tool or a frozen GAM effect."
   @type prepared :: %{required(String.t()) => term()}
+
+  @typedoc "The status information available for a locally scoped request."
+  @type observation_result :: {:ok, ExGIP.document()} | {:error, atom()}
 
   @binding_keys [:from, :to, :capability, :relation, :purpose, :evidence_refs]
 
-  @doc "Validates portable tool inputs before Spectre stages work."
+  @doc """
+  Validates the local request reference and, for submissions, the JSON input
+  and UTC deadline. Adds the Stack's authority binding to the proposal that
+  Spectre presents for consent.
+  """
   @spec prepare(:submit | :observe, term(), map()) :: {:ok, prepared()} | {:error, atom()}
   def prepare(:submit, %{request_ref: ref, input: input, expires_at: expiry} = args, trusted)
       when map_size(args) == 3,
@@ -35,6 +43,7 @@ defmodule SpectreGIP.Tool do
       )
       when map_size(args) == 3 and is_map(input) and is_binary(expiry) do
     with :ok <- validate_ref(ref),
+         {:ok, _} <- encode_input(input),
          {:ok, timestamp, 0} <- DateTime.from_iso8601(expiry),
          true <- Request.format_time(timestamp) == expiry do
       {:ok, Map.put(args, "binding", binding_material(config))}
@@ -52,41 +61,91 @@ defmodule SpectreGIP.Tool do
 
   def prepare(_operation, _args, _trusted), do: {:error, :invalid_request_arguments}
 
-  @doc "Submits the approved proposal through the caller gateway and its disclosure policy."
+  @doc """
+  Submits a frozen proposal after checking its authority binding, the runtime's
+  client for the authenticated subject and the caller gateway's disclosure policy.
+  A lost carrier reply returns `:ambiguous` so the same reference can be observed.
+  """
   @impl Spectre.Server.GAM.EffectAdapter
-  @spec execute_effect(:submit, prepared(), map()) :: Spectre.Server.GAM.EffectAdapter.result()
-  def execute_effect(:submit, args, context) do
-    config = context.effect_config
-
-    with true <- args["binding"] == binding_material(config),
+  @spec execute_effect(atom() | String.t(), map(), map()) ::
+          Spectre.Server.GAM.EffectAdapter.result()
+  def execute_effect(
+        :submit,
+        %{"binding" => binding, "expires_at" => expiry, "input" => input, "request_ref" => ref} =
+          args,
+        %{effect_config: config} = context
+      )
+      when is_binary(expiry) and is_map(input) and (is_map(config) or is_list(config)) do
+    with true <- binding == binding_material(config),
+         :ok <- validate_ref(ref),
+         {:ok, _} <- encode_input(input),
          {:ok, client, subject} <- scoped_client(context),
-         {:ok, expires_at, 0} <- DateTime.from_iso8601(args["expires_at"]) do
+         {:ok, expires_at, 0} <- DateTime.from_iso8601(expiry),
+         true <- Request.format_time(expires_at) == expiry do
       config
       |> build_request(subject, args, expires_at)
-      |> submit(client, args["request_ref"])
+      |> submit(client, ref)
     else
       _ -> {:error, :definitive_no_effect, :missing_execution_scope}
     end
   end
 
-  @doc "Returns a caller-verified observation for this subject's request reference."
-  @spec invoke(:observe, prepared(), map()) :: {:ok, map()} | {:error, atom()}
-  def invoke(:observe, %{"request_ref" => ref}, %{service_context: context, config: config}) do
-    with {:ok, client, subject} <- scoped_client(context) do
-      handle = handle(config, subject, ref)
+  def execute_effect(_operation, _args, _context),
+    do: {:error, :definitive_no_effect, :missing_execution_scope}
 
-      case Client.sync(client, handle) do
-        {:ok, nil} -> {:ok, %{"status" => "pending"}}
-        {:ok, outcome} -> {:ok, Map.take(outcome, ["status", "sequence", "reason", "output"])}
-        {:error, _} -> {:error, :observation_unavailable}
-      end
+  @doc """
+  Synchronizes the subject's request and returns its verified status projection.
+  If the peer is unreachable, returns the last verified observation from the
+  caller journal when one is available.
+  """
+  @spec invoke(:observe, prepared(), map()) :: observation_result()
+  def invoke(:observe, %{"request_ref" => ref}, %{service_context: context, config: config}) do
+    with :ok <- validate_ref(ref), {:ok, client, subject} <- scoped_client(context) do
+      observe(client, handle(config, subject, ref))
     end
   end
 
-  @doc "Keeps the bounded portable result of the observer tool."
-  @spec project(:observe, {:ok, map()} | {:error, atom()}) ::
-          {:ok, {:ok, map()} | {:error, atom()}}
+  def invoke(:observe, _args, _context), do: {:error, :observation_unavailable}
+
+  @doc "Passes the portable observation result to the Spectre tool consumer."
+  @spec project(:observe, observation_result()) :: {:ok, observation_result()}
   def project(:observe, result), do: {:ok, result}
+
+  defp observe(client, handle) do
+    case Client.sync(client, handle) do
+      {:ok, nil} ->
+        {:ok, %{"status" => "pending"}}
+
+      {:ok, outcome} ->
+        observation(outcome)
+
+      {:error, reason} ->
+        if transport_unavailable?(reason),
+          do: last_observation(client, handle),
+          else: {:error, :observation_unavailable}
+    end
+  catch
+    :exit, _ -> {:error, :observation_unavailable}
+  end
+
+  defp transport_unavailable?(reason) when reason in [:timeout, :gateway_unavailable], do: true
+  defp transport_unavailable?({kind, _}) when kind in [:connection, :transport_exit], do: true
+  defp transport_unavailable?(_), do: false
+
+  defp last_observation(client, handle) do
+    case Client.status(client, handle) do
+      {:ok, outcome} when is_map(outcome) -> observation(outcome)
+      _ -> {:error, :observation_unavailable}
+    end
+  end
+
+  defp observation(outcome), do: {:ok, Map.take(outcome, ~w(status sequence reason output))}
+
+  defp encode_input(input) do
+    input |> JSON.encode!() |> Wire.decode()
+  rescue
+    _ in [ArgumentError, Protocol.UndefinedError] -> {:error, :invalid_input}
+  end
 
   defp validate_ref(ref) when is_binary(ref) do
     if Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/, ref) do
@@ -109,6 +168,8 @@ defmodule SpectreGIP.Tool do
     else
       _ -> {:error, :missing_execution_scope}
     end
+  catch
+    :exit, _ -> {:error, :missing_execution_scope}
   end
 
   defp scoped_client(_), do: {:error, :missing_execution_scope}
@@ -165,5 +226,9 @@ defmodule SpectreGIP.Tool do
       {:error, _} ->
         {:error, :definitive_no_effect, :submission_refused}
     end
+  catch
+    # Client.submit/2 handles carrier exits as delivery failures. An exit
+    # before it invokes the carrier leaves the remote service untouched.
+    :exit, _ -> {:error, :definitive_no_effect, :submission_refused}
   end
 end

@@ -2,10 +2,12 @@ defmodule SpectreGIP.IntegrationTest do
   use ExUnit.Case, async: true
 
   alias ExGIP.{Client, Request, Transport}
-  alias Spectre.Server
+  alias Spectre.{Integration, Server}
+  alias Spectre.Server.Context
+  alias Spectre.Stack.Installable
+  alias SpectreGIP.Demo.{Agent, Listener, Session}
   alias SpectreGIP.Demo.Domain, as: Example
-  alias SpectreGIP.Demo.{Listener, Session}
-  alias SpectreGIP.{Discovery, Package, Tool}
+  alias SpectreGIP.{Discovery, Observer, Package, Tool}
 
   @alpha "https://alpha.example"
   @beta "https://beta.example"
@@ -110,6 +112,16 @@ defmodule SpectreGIP.IntegrationTest do
                     {:activity, %{ref: ^activity_ref},
                      {:completed, %{"status" => "completed", "sequence" => 3}}}},
                    5_000
+  end
+
+  test "the observation Activity reports invalid input and a missing observation as failures" do
+    ctx = %Context{}
+
+    assert %{commands: [%{kind: :fail_activity, args: [:invalid_request_ref]}]} =
+             Observer.handle_start(%{}, ctx)
+
+    assert %{commands: [%{kind: :fail_activity, args: [:observation_unavailable]}]} =
+             Observer.handle_result(:observed, {:error, :observation_unavailable}, ctx)
   end
 
   test "GAM confirmation cannot override Alpha's current disclosure policy", %{
@@ -217,7 +229,14 @@ defmodule SpectreGIP.IntegrationTest do
     assert {:error, :unexpected_peer} =
              Discovery.route(%{service | card: %{}}, "allocation.request", "1.0", route_options)
 
-    for opts <- [[origin: nil], [peer: @alpha], [from: nil], [evidence_refs: [123]]] do
+    for opts <- [
+          [origin: nil],
+          [peer: @alpha],
+          [from: nil],
+          [from: @beta],
+          [relation: %{"id" => "alpha-beta-partners", "generation" => 9_007_199_254_740_992}],
+          [evidence_refs: [123]]
+        ] do
       assert {:error, _} =
                Discovery.route(
                  service,
@@ -234,10 +253,18 @@ defmodule SpectreGIP.IntegrationTest do
 
     assert {:error, :capability_not_advertised} =
              Discovery.route(service, "allocation.request", "2.0", route_options)
+
+    missing_caps = update_in(service.card, &Map.delete(&1, "capabilities"))
+
+    assert {:error, :capability_not_advertised} =
+             Discovery.route(missing_caps, "allocation.request", "1.0", route_options)
   end
 
   test "the registered effect rejects a changed approval binding or missing subject scope" do
     config = Map.new(Session.config())
+
+    assert {:ok, %{id: :gip}} = Installable.verify(Package)
+    assert %Integration{} = config |> Package.integration() |> Integration.validate!()
 
     assert %{gip_submit: %{side_effect: :idempotent, partition: [:subject]}} =
              Package.effects(config)
@@ -250,6 +277,18 @@ defmodule SpectreGIP.IntegrationTest do
 
     assert {:ok, args} = Tool.prepare(:submit, input, %{config: config})
     assert {:error, :invalid_request_ref} = Tool.prepare(:observe, %{request_ref: 123}, %{})
+    assert {:ok, installation} = Spectre.Stack.installation(Agent, :gip)
+
+    assert {:error, :invalid_gip_clients} =
+             Package.child_specs(installation, clients: [{@subject, :bad}])
+
+    assert {:error, :invalid_gip_clients} =
+             Package.child_specs(installation, clients: %{@subject => :bad})
+
+    assert {:error, :observation_unavailable} = Tool.invoke(:observe, %{}, %{})
+
+    assert {:error, :definitive_no_effect, :missing_execution_scope} =
+             Tool.execute_effect(:submit, args, %{})
 
     for binding <- [config, %{config | purpose: "different-purpose"}] do
       assert {:error, :definitive_no_effect, :missing_execution_scope} =
@@ -300,11 +339,49 @@ defmodule SpectreGIP.IntegrationTest do
     assert %{"status" => "completed", "sequence" => 3} = observe(lossy_server, ref)
   end
 
+  defmodule ObservationReply do
+    @moduledoc false
+    @behaviour ExGIP.Transport
+
+    @impl true
+    @spec exchange(binary(), ExGIP.Transport.response()) :: ExGIP.Transport.response()
+    def exchange(_bytes, response), do: response
+  end
+
+  test "retains the last verified observation through transport failure", c do
+    ref = "offline"
+    submit(c.server, ref, "sample-unit")
+    assert %{"status" => "received", "sequence" => 1} = observe(c.server, ref)
+
+    unsent = prepare(@subject, "not-delivered", "sample-unit")
+    assert {:ok, _} = ExGIP.send_request(c.alpha, Request.encode(unsent))
+    assert %{"status" => "pending"} = observe(c.server, "not-delivered")
+
+    for {id, response, expected} <- [
+          {:disconnected, {:error, {:connection, :closed}},
+           %{"status" => "received", "sequence" => 1}},
+          {:timed_out, {:error, :timeout}, %{"status" => "received", "sequence" => 1}},
+          {:invalid_reply, {:ok, "invalid packet"}, "Observation unavailable"}
+        ] do
+      client = Client.new(c.alpha, {ObservationReply, response})
+      observing_server = server(runtime(%{@subject => client}, {:runtime, id}), @subject, id)
+      assert observe(observing_server, ref) == expected
+      assert observe(observing_server, "unknown-ref") == "Observation unavailable"
+      assert observe(observing_server, "not-delivered") == "Observation unavailable"
+    end
+  end
+
   test "invalid references, extra authority fields and invalid deadlines never become proposals" do
     asserts = [
       %{request_ref: "../../foreign", input: %{}, expires_at: "2030-01-01T12:00:00Z"},
       %{request_ref: "local", input: %{}, expires_at: "2030-01-01T12:00:00Z", to: "other"},
-      %{request_ref: "local", input: %{}, expires_at: "no-time"}
+      %{request_ref: "local", input: %{}, expires_at: "no-time"},
+      %{
+        request_ref: "local",
+        input: %{"unit" => {"in", "tuple"}},
+        expires_at: "2030-01-01T12:00:00Z"
+      },
+      %{request_ref: "local", input: %{"unit" => 1, unit: 2}, expires_at: "2030-01-01T12:00:00Z"}
     ]
 
     for payload <- asserts do

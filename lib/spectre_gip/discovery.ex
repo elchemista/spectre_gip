@@ -11,21 +11,17 @@ defmodule SpectreGIP.Discovery do
   alias ExGIP.Transport.{HTTP, WebSocket}
 
   @native_transports %{"https" => {"https", HTTP}, "websocket" => {"wss", WebSocket}}
+  @max_relation_generation 9_007_199_254_740_991
 
   @typedoc "Card, manifest, contracts and resolved interfaces returned by ExGIP discovery."
-  @type service :: %{
-          card: map(),
-          manifest: map(),
-          schemas: [map()],
-          interfaces: [map()]
-        }
+  @type service :: ServiceDiscovery.bundle()
 
   @typedoc "Options for the Stack, the carrier and the caller gateway's contract catalog."
   @type route :: %{
           stack: keyword(),
           transport: ExGIP.Transport.t(),
-          manifests: [map()],
-          payload_schemas: [map()]
+          manifests: [ExGIP.document()],
+          payload_schemas: [ExGIP.document()]
         }
 
   @doc "Fetches the Service Card and its related contracts using ExGIP discovery."
@@ -63,27 +59,32 @@ defmodule SpectreGIP.Discovery do
 
   defp verified_peer(_, _), do: {:error, :unexpected_peer}
 
-  defp advertised_capability(service, id, version) do
+  defp advertised_capability(
+         %{card: %{"capabilities" => advertised}, manifest: %{"capabilities" => contracts}},
+         id,
+         version
+       )
+       when is_list(advertised) and is_list(contracts) do
     matches? = &match?(%{"id" => ^id, "version" => ^version}, &1)
 
-    with true <- Enum.any?(service.card["capabilities"], matches?),
-         %{} = cap <- Enum.find(service.manifest["capabilities"], matches?) do
+    with true <- Enum.any?(advertised, matches?),
+         %{} = cap <- Enum.find(contracts, matches?) do
       {:ok, cap}
     else
       _ -> {:error, :capability_not_advertised}
     end
   end
 
+  defp advertised_capability(_service, _id, _version), do: {:error, :capability_not_advertised}
+
   defp stack_binding(peer, capability, opts) do
     from = opts[:from]
     purpose = opts[:purpose]
     refs = Keyword.get(opts, :evidence_refs, [])
 
-    with true <- valid_identity?(from),
+    with true <- valid_identity?(from) and from != peer,
          true <- purpose in capability["governance"]["purposes"],
-         %{"id" => id, "generation" => generation} = relation <- opts[:relation],
-         true <-
-           map_size(relation) == 2 and token?(id) and is_integer(generation) and generation > 0,
+         :ok <- validate_relation(opts[:relation]),
          true <- is_list(refs) and Enum.all?(refs, &token?/1) and Enum.uniq(refs) == refs do
       {:ok,
        [
@@ -91,13 +92,21 @@ defmodule SpectreGIP.Discovery do
          to: peer,
          capability: capability["id"] <> "@" <> capability["version"],
          purpose: purpose,
-         relation: relation,
+         relation: opts[:relation],
          evidence_refs: refs
        ]}
     else
       _ -> {:error, :invalid_stack_binding}
     end
   end
+
+  defp validate_relation(%{"id" => id, "generation" => generation} = relation)
+       when map_size(relation) == 2 and is_integer(generation) and
+              generation in 1..@max_relation_generation do
+    if token?(id), do: :ok, else: :error
+  end
+
+  defp validate_relation(_), do: :error
 
   defp transport(interfaces, opts) do
     transport_opts = Keyword.get(opts, :transport_options, [])

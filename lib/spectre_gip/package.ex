@@ -37,7 +37,7 @@ defmodule SpectreGIP.Package do
 
   @doc "Registers the scoped operation for the Spectre managed effect executor."
   @impl Spectre.Stack.Installable
-  @spec effects(map() | keyword()) :: map()
+  @spec effects(map() | keyword()) :: Spectre.Stack.Effects.t()
   def effects(config) do
     %{
       gip_submit: %{
@@ -53,12 +53,24 @@ defmodule SpectreGIP.Package do
     }
   end
 
-  @doc "Keeps runtime clients outside compiled Stack definitions and agent checkpoints."
+  @doc """
+  Starts the resource containing runtime clients keyed by authenticated subject.
+
+  Set `:clients` to a map of nonempty subject strings to `ExGIP.Client` structs.
+  The clients stay outside compiled Stack definitions and agent checkpoints.
+  """
   @impl Spectre.Stack.Installable
   @spec child_specs(Spectre.Stack.Installation.t(), keyword()) ::
-          [{atom(), Supervisor.child_spec()}]
+          [{atom(), Supervisor.child_spec()}] | {:error, :invalid_gip_clients}
   def child_specs(_installation, opts) do
-    clients = Keyword.fetch!(opts, :clients)
-    [{:gip_clients, %{id: Agent, start: {Agent, :start_link, [fn -> clients end]}}}]
+    with {:ok, clients} when is_map(clients) <- Keyword.fetch(opts, :clients),
+         true <- Enum.all?(clients, &valid_client?/1) do
+      [{:gip_clients, %{id: Agent, start: {Agent, :start_link, [fn -> clients end]}}}]
+    else
+      _ -> {:error, :invalid_gip_clients}
+    end
   end
+
+  defp valid_client?({subject, %ExGIP.Client{}}), do: is_binary(subject) and subject != ""
+  defp valid_client?(_), do: false
 end
