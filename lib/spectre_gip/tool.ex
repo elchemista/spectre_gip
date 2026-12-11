@@ -13,6 +13,12 @@ defmodule SpectreGIP.Tool do
   alias ExGIP.{Client, Handle, Request, Wire}
   alias Spectre.Stack.Runtime
 
+  @type scope ::
+          String.t()
+          | {String.t(), String.t()}
+          | {:organization, String.t(), String.t()}
+          | {String.t(), String.t(), String.t()}
+
   @typedoc "Portable arguments prepared for a Spectre tool or a frozen GAM effect."
   @type prepared :: %{required(String.t()) => term()}
 
@@ -69,29 +75,44 @@ defmodule SpectreGIP.Tool do
   @impl Spectre.Server.GAM.EffectAdapter
   @spec execute_effect(atom() | String.t(), map(), map()) ::
           Spectre.Server.GAM.EffectAdapter.result()
-  def execute_effect(
-        :submit,
-        %{"binding" => binding, "expires_at" => expiry, "input" => input, "request_ref" => ref} =
-          args,
-        %{effect_config: config} = context
-      )
-      when is_binary(expiry) and is_map(input) and (is_map(config) or is_list(config)) do
+  def execute_effect(operation, args, context) do
+    case prepare_execution(operation, args, context) do
+      {:ok, client, request} -> submit(request, client, args["request_ref"])
+      {:error, reason} -> {:error, :definitive_no_effect, reason}
+    end
+  end
+
+  @doc "Recovers the receipt of a submission. Completion of the remote service is a separate observation."
+  @impl Spectre.Server.GAM.EffectAdapter
+  @spec observe_effect(atom() | String.t(), map(), map()) ::
+          {:ok, :succeeded, map()} | {:error, term()}
+  def observe_effect(operation, args, context) do
+    with {:ok, client, request} <- prepare_execution(operation, args, context),
+         {:ok, receipt} <- Client.delivery_receipt(client, request) do
+      {:ok, :succeeded, Map.put(receipt, "request_ref", args["request_ref"])}
+    end
+  end
+
+  defp prepare_execution(
+         :submit,
+         %{"binding" => binding, "expires_at" => expiry, "input" => input, "request_ref" => ref} =
+           args,
+         %{effect_config: config} = context
+       )
+       when is_binary(expiry) and is_map(input) and (is_map(config) or is_list(config)) do
     with true <- binding == binding_material(config),
          :ok <- validate_ref(ref),
          {:ok, _} <- encode_input(input),
          {:ok, client, subject} <- scoped_client(context),
          {:ok, expires_at, 0} <- DateTime.from_iso8601(expiry),
          true <- Request.format_time(expires_at) == expiry do
-      config
-      |> build_request(subject, args, expires_at)
-      |> submit(client, ref)
+      {:ok, client, build_request(config, subject, args, expires_at)}
     else
-      _ -> {:error, :definitive_no_effect, :missing_execution_scope}
+      _ -> {:error, :missing_execution_scope}
     end
   end
 
-  def execute_effect(_operation, _args, _context),
-    do: {:error, :definitive_no_effect, :missing_execution_scope}
+  defp prepare_execution(_, _, _), do: {:error, :missing_execution_scope}
 
   @doc """
   Synchronizes the subject's request and returns its verified status projection.
@@ -157,9 +178,9 @@ defmodule SpectreGIP.Tool do
 
   defp validate_ref(_), do: {:error, :invalid_request_ref}
 
-  defp scoped_client(%{agent: agent, identity: %{subject: subject}, options: opts})
-       when is_binary(subject) do
-    with runtime when not is_nil(runtime) <- opts[:stack_runtime],
+  defp scoped_client(%{agent: agent, identity: identity, options: opts}) do
+    with {:ok, subject} <- SpectreGIP.Scope.key(identity),
+         runtime when not is_nil(runtime) <- opts[:stack_runtime],
          {:ok, %{stack: stack}} <- Spectre.Definition.fetch(agent),
          {:ok, ref} <- Spectre.Stack.resolve(stack, :resource, :gip_clients),
          {:ok, resource} <- Runtime.resolve(runtime, ref),
@@ -175,7 +196,7 @@ defmodule SpectreGIP.Tool do
   defp scoped_client(_), do: {:error, :missing_execution_scope}
 
   @doc "Builds the exact proposal for a validated subject and prepared tool arguments."
-  @spec build_request(map() | keyword(), String.t(), prepared(), DateTime.t()) :: Request.t()
+  @spec build_request(map() | keyword(), scope(), prepared(), DateTime.t()) :: Request.t()
   def build_request(config, subject, args, expiry) do
     Request.new(
       id: handle(config, subject, args["request_ref"]).id,
@@ -191,12 +212,18 @@ defmodule SpectreGIP.Tool do
   end
 
   @doc "Derives the stable GIP handle for a local subject and request reference."
-  @spec handle(map() | keyword(), String.t(), String.t()) :: Handle.t()
+  @spec handle(map() | keyword(), scope(), String.t()) :: Handle.t()
   def handle(config, subject, ref) do
     peer = option(config, :to)
 
     id =
-      [option(config, :from), peer, option(config, :capability), subject, ref]
+      [
+        option(config, :from),
+        peer,
+        option(config, :capability),
+        SpectreGIP.Scope.wire(subject),
+        ref
+      ]
       |> JSON.encode!()
       |> Wire.digest()
 

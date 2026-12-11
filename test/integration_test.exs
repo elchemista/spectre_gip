@@ -322,10 +322,59 @@ defmodule SpectreGIP.IntegrationTest do
     end
   end
 
+  test "equal subject and reference in two tenants produce independent proposals", c do
+    client = Client.new(c.alpha, {Transport.Local, c.beta})
+    keys = [{"a", @subject}, {"b", @subject}]
+    runtime = runtime(Map.new(keys, &{&1, client}), :tenants)
+
+    [first, second] =
+      for {tenant, subject} <- keys do
+        options = Session.options(runtime, subject)
+        options = Keyword.put(options, :identity, %{subject: subject, tenant: tenant})
+        start_supervised!(Supervisor.child_spec({Server, options}, id: tenant))
+      end
+
+    submit(first, "one", "first")
+    assert observe(second, "one") != %{"status" => "received", "sequence" => 1}
+    submit(second, "one", "second")
+    [a, b] = Enum.map(keys, &Tool.handle(Session.config(), &1, "one"))
+    refute a.id == b.id
+
+    for h <- [a, b] do
+      assert {:ok, %{"status" => "received"}} = ExGIP.status(c.beta, :inbound, @alpha, h.id)
+    end
+
+    assert :error = SpectreGIP.Scope.key(%{subject: @subject, tenant: nil})
+    assert :error = SpectreGIP.Scope.key(%{subject: @subject, organization: "a", org: "b"})
+  end
+
   test "reconciles an accepted proposal after the carrier loses its acknowledgement", c do
     client = Client.new(c.alpha, {LostAcknowledgement, c.beta})
     lossy_runtime = runtime(%{@subject => client}, :lossy_runtime)
-    lossy_server = server(lossy_runtime, @subject, :lossy_conversation)
+
+    reviewer =
+      Task.async(fn ->
+        receive do
+          {:review, server, duty, receipt} ->
+            Spectre.GAM.resolve_duty(server, duty, :ratify, supporting_refs: [receipt])
+        after
+          20_000 -> :expired
+        end
+      end)
+
+    options =
+      Session.options(lossy_runtime, @subject)
+      |> Keyword.put(:identity, %{subject: @subject, conversation: "lossy"})
+      |> Keyword.update!(
+        :gam,
+        &Keyword.merge(&1,
+          storage: {:disk, Path.join(c.tmp_dir, "agent")},
+          reviewer: [identity: %{subject: "independent-reviewer"}, consumer: reviewer.pid]
+        )
+      )
+
+    child = Supervisor.child_spec({Server, options}, id: :lossy_conversation)
+    lossy_server = start_supervised!(child)
 
     ref = "lost-ack"
     request = approve_receiver(c.beta, ref, "sample-unit")
@@ -333,6 +382,28 @@ defmodule SpectreGIP.IntegrationTest do
     :ok = Session.decide(lossy_server, interaction, :confirm)
 
     assert Session.reply(lossy_server) == "Check delivery"
+    assert {:ok, before} = Server.gam_view(lossy_server)
+    assert %{attempt_ref: attempt} = Enum.find(before.outcomes, &(&1.status == :ambiguous))
+
+    stop_supervised!(:lossy_conversation)
+    lossy_server = start_supervised!(child)
+
+    assert {:ok, %{status: :succeeded, attempt_ref: ^attempt} = receipt} =
+             Spectre.GAM.reconcile(lossy_server, attempt)
+
+    assert {:ok, ^receipt} = Spectre.GAM.reconcile(lossy_server, attempt)
+    assert {:ok, after_lookup} = Server.gam_view(lossy_server)
+    assert after_lookup.attempts == before.attempts
+    assert [%{status: :open} = duty] = after_lookup.duties
+
+    assert {:error, :untrusted_reviewer_transport} =
+             Spectre.GAM.resolve_duty(lossy_server, duty.ref, :ratify,
+               supporting_refs: [receipt.ref]
+             )
+
+    send(reviewer.pid, {:review, lossy_server, duty.ref, receipt.ref})
+    assert {:ok, %{primary: %{decision: %{outcome: :admitted}}}} = Task.await(reviewer, 5000)
+    assert {:ok, %{duties: [%{status: :disposed}]}} = Server.gam_view(lossy_server)
     assert {:ok, %{"status" => "received"}} = ExGIP.status(c.beta, :inbound, @alpha, request.id)
     assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(c.beta, @alpha, request.id)
     assert {:ok, %{"status" => "completed"}} = ExGIP.advance(c.beta, @alpha, request.id)

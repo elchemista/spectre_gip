@@ -6,7 +6,9 @@ A **Service Card** is a public list of the jobs Beta offers. A **capability** is
 
 ## Run your first request
 
-Put `spectre_gip` and `ex_gip` in the same parent directory. Use the `feat/governed-service-interface` branch of ExGIP and Elixir 1.19 or later. This project pins Spectre `0.5.0`. Set `SPECTRE_GIP_EX_GIP_PATH` if your ExGIP checkout lives elsewhere.
+Use Elixir 1.19 or later. This review branch pins the matching Spectre and
+ExGIP commits. For local work, set `SPECTRE_PATH` and
+`SPECTRE_GIP_EX_GIP_PATH` to the corresponding checkouts before running Mix.
 
 From the `spectre_gip` directory, run the example.
 
@@ -154,3 +156,50 @@ mix dialyzer
 The tests use real Spectre servers, managed GAM and signed ExGIP gateways. The HTTPS test downloads the example's public contracts through the same listener the script starts. It submits over HTTPS and reads signed observations over secure WebSocket. The rest of the suite covers consent, local disclosure, peer refusal, subject isolation, idempotency and lost acknowledgements.
 
 Credo checks the library, tests and example source for style, complexity and common mistakes. Dialyzer checks the compiled Elixir library for type inconsistencies. Dialyxir builds a cache of dependency types on its first run so subsequent checks can reuse it. [Credo overview](https://hexdocs.pm/credo/overview.html) · [Dialyxir task](https://hexdocs.pm/dialyxir/Mix.Tasks.Dialyzer.html)
+
+
+## Recovering a submission
+
+After a lost acknowledgement, locate the ambiguous Outcome with
+`Spectre.Server.gam_view(server)`. The root consumer can call
+`Spectre.GAM.reconcile(server, outcome.attempt_ref)`. The adapter rebuilds the
+original request from frozen material and asks ExGIP for a verified receipt.
+A verified event proves submission, including a request subsequently declined
+by the recipient. Continue observing the remote handle for its business result.
+A lookup with no proof leaves the Attempt uncertain. The independent reviewer
+decides disposition of the original Duty.
+
+The integration test stops the root after the acknowledgement is lost,
+reopens its disk store, looks up the receipt twice, verifies there is only one
+original Attempt and has a separate reviewer record a disposition.
+
+## Client identity
+
+Use trusted identity fields from the authenticated session. Register clients
+by tenant and subject when a subject identifier can repeat across tenants.
+
+```elixir
+clients = %{{"hotel-a", "operator-1"} => first, {"hotel-b", "operator-1"} => second}
+identity = %{tenant: "hotel-a", subject: "operator-1"}
+```
+
+With only a subject, the existing binary key and wire ID remain stable.
+With an organization, use `{:organization, organization, subject}` or
+`{tenant, organization, subject}`. The identity accepts `:org` as an alias
+for `:organization`. Empty or conflicting values fail closed. A scoped lookup
+never falls back to a bare subject. The same key scopes submission, observation,
+late receipts and `SpectreGIP.Tool.handle/3`. Conversation IDs remain separate
+from the durable request namespace.
+
+## Booking refund exercise
+
+Run `MIX_ENV=test mix test test/refund_recovery_test.exs` for the YAT fixture.
+A tenant-scoped operator approves a €60 request with a €100 proposal budget.
+A lost transport reply triggers a delivery lookup. The receiving gateway
+restarts after handing off the external effect. Its worker recovers the key
+from SQLite and reconciles the recorded provider result. The test uses a
+simulated provider and performs no financial transactions.
+
+This policy caps the value of submitted proposals. A later refusal at the
+receiving service is a separate business event. Do not silently restore the
+budget on a timeout or treat a signed intake receipt as a payment receipt.

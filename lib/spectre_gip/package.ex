@@ -56,7 +56,7 @@ defmodule SpectreGIP.Package do
   @doc """
   Starts the resource containing runtime clients keyed by authenticated subject.
 
-  Set `:clients` to a map of nonempty subject strings to `ExGIP.Client` structs.
+  Set `:clients` to a map of subject strings or scoped subject tuples to `ExGIP.Client` structs.
   The clients stay outside compiled Stack definitions and agent checkpoints.
   """
   @impl Spectre.Stack.Installable
@@ -71,6 +71,6 @@ defmodule SpectreGIP.Package do
     end
   end
 
-  defp valid_client?({subject, %ExGIP.Client{}}), do: is_binary(subject) and subject != ""
+  defp valid_client?({subject, %ExGIP.Client{}}), do: SpectreGIP.Scope.valid?(subject)
   defp valid_client?(_), do: false
 end
