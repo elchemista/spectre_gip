@@ -15,7 +15,7 @@ mix deps.get
 mix run examples/first_request.exs
 ```
 
-The example starts both gateways and an HTTPS listener on a temporary local port. It creates a certificate and signing keys for the example and uses in-memory journals. Commands use Spectre's regex router, so the example works without an API key or a language model. The script confirms the GAM prompt automatically after checking that Beta's journal is empty for this request.
+The example starts both gateways and an HTTPS listener on a temporary local port. It creates a certificate and signing keys, uses in-memory journals and fixes the gateway clocks for repeatable proposal deadlines. Commands use Spectre's regex router, so the example works without an API key or a language model. The script confirms the GAM prompt automatically after checking that Beta's journal is empty for this request.
 
 1. **Find a job.** Alpha downloads Beta's Service Card, manifest and schemas over HTTPS. The card gives Alpha the address and version. The manifest and schemas describe what it can send and what it can expect back.
 2. **Ask before sending.** GAM shows the exact destination, purpose, relationship and unit. The script plays the operator and confirms the proposal. Alpha's gateway checks what it may share and signs the request.
@@ -146,11 +146,11 @@ mix deps.get
 mix run examples/first_request.exs
 mix run examples/first_request.exs --reject
 mix format --check-formatted
-mix test --warnings-as-errors
+mix test --warnings-as-errors --cover
 mix credo --strict
 mix dialyzer
 ```
 
-The tests use real Spectre servers, managed GAM and signed ExGIP gateways. They cover consent, local disclosure, peer refusal, subject isolation, idempotency, lost acknowledgements and verified observations across HTTPS and secure WebSocket.
+The tests use real Spectre servers, managed GAM and signed ExGIP gateways. The HTTPS test downloads the example's public contracts through the same listener the script starts. It submits over HTTPS and reads signed observations over secure WebSocket. The rest of the suite covers consent, local disclosure, peer refusal, subject isolation, idempotency and lost acknowledgements.
 
 Credo checks the library, tests and example source for style, complexity and common mistakes. Dialyzer checks the compiled Elixir library for type inconsistencies. Dialyxir builds a cache of dependency types on its first run so subsequent checks can reuse it. [Credo overview](https://hexdocs.pm/credo/overview.html) · [Dialyxir task](https://hexdocs.pm/dialyxir/Mix.Tasks.Dialyzer.html)

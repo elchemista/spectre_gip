@@ -2,12 +2,10 @@ defmodule SpectreGIP.IntegrationTest do
   use ExUnit.Case, async: true
 
   alias ExGIP.{Client, Request, Transport}
-  alias ExGIP.Service.Card
   alias Spectre.Server
   alias SpectreGIP.Demo.Domain, as: Example
-  alias SpectreGIP.Demo.Session
-  alias SpectreGIP.Discovery
-  alias SpectreGIP.Tool
+  alias SpectreGIP.Demo.{Listener, Session}
+  alias SpectreGIP.{Discovery, Package, Tool}
 
   @alpha "https://alpha.example"
   @beta "https://beta.example"
@@ -140,38 +138,21 @@ defmodule SpectreGIP.IntegrationTest do
   end
 
   test "imports signed service routes, submits over HTTPS and observes over WSS", c do
-    {authority, ca} = secure_carrier(c.beta)
-    origin = "https://#{authority}"
+    {:ok, listener, origin, ca} = Listener.start_link(c.beta)
+    Process.unlink(listener)
+    on_exit(fn -> Supervisor.stop(listener) end)
 
-    http = %{"protocol" => "gip", "transport" => "https", "url" => origin <> "/gip"}
+    assert {:ok, service} =
+             Discovery.fetch(origin, expected_identity: @beta, transport_opts: [cacerts: [ca]])
 
-    websocket = %{
-      "protocol" => "gip",
-      "transport" => "websocket",
-      "url" => "wss://#{authority}/gip/ws"
-    }
+    assert {:ok, %{status: 404}} =
+             Req.get(origin <> "/schemas/unpublished.json",
+               connect_options: [transport_opts: [cacerts: [ca]]]
+             )
 
-    service = import_service([http, websocket])
     route_options = [peer: @beta, origin: origin] ++ Map.to_list(Map.new(Session.config()))
 
-    assert {:error, :no_trusted_native_interface} =
-             Discovery.route(
-               service,
-               "allocation.request",
-               "1.0",
-               Keyword.put(route_options, :origin, @beta)
-             )
-
-    assert {:error, :unexpected_peer} =
-             Discovery.route(
-               service,
-               "allocation.request",
-               "1.0",
-               Keyword.put(route_options, :peer, @alpha)
-             )
-
-    assert {:error, :capability_not_advertised} =
-             Discovery.route(service, "allocation.request", "2.0", route_options)
+    assert_untrusted_route_options(service, route_options)
 
     assert {:ok, http_route} =
              Discovery.route(
@@ -181,22 +162,34 @@ defmodule SpectreGIP.IntegrationTest do
                route_options ++ [transport_options: [transport_opts: [cacerts: [ca]]]]
              )
 
+    websocket_first = %{service | interfaces: Enum.reverse(service.interfaces)}
+
     assert {:ok, websocket_route} =
              Discovery.route(
-               import_service([websocket, http]),
+               websocket_first,
                "allocation.request",
                "1.0",
                route_options ++ [transport_options: [cacerts: [ca]]]
              )
 
     assert Map.new(http_route.stack) == Map.new(Session.config())
-    assert http_route.manifests == [Example.Service.manifest()]
-    assert MapSet.new(http_route.payload_schemas) == MapSet.new(Example.Service.schemas())
+    assert http_route.manifests == [service.manifest]
+    assert Enum.sort(http_route.payload_schemas) == Enum.sort(service.schemas)
     assert {Transport.HTTP, _} = http_route.transport
     assert {Transport.WebSocket, _} = websocket_route.transport
 
-    http = Client.new(c.alpha, http_route.transport)
-    socket = Client.new(c.alpha, websocket_route.transport)
+    caller =
+      gateway(
+        Example.options(@alpha, c.keys, c.tmp_dir,
+          store: :ets,
+          manifests: http_route.manifests,
+          payload_schemas: http_route.payload_schemas
+        ),
+        :advertised_contracts
+      )
+
+    http = Client.new(caller, http_route.transport)
+    socket = Client.new(caller, websocket_route.transport)
 
     http_runtime = runtime(%{@subject => http}, :http_runtime)
     websocket_runtime = runtime(%{@subject => socket}, :socket_runtime)
@@ -210,6 +203,58 @@ defmodule SpectreGIP.IntegrationTest do
     assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(c.beta, @alpha, request.id)
     assert {:ok, %{"status" => "completed"}} = ExGIP.advance(c.beta, @alpha, request.id)
     assert %{"status" => "completed", "sequence" => 3} = observe(observing_server, ref)
+  end
+
+  defp assert_untrusted_route_options(service, route_options) do
+    assert {:error, :no_trusted_native_interface} =
+             Discovery.route(
+               service,
+               "allocation.request",
+               "1.0",
+               Keyword.put(route_options, :origin, @beta)
+             )
+
+    assert {:error, :unexpected_peer} =
+             Discovery.route(%{service | card: %{}}, "allocation.request", "1.0", route_options)
+
+    for opts <- [[origin: nil], [peer: @alpha], [from: nil], [evidence_refs: [123]]] do
+      assert {:error, _} =
+               Discovery.route(
+                 service,
+                 "allocation.request",
+                 "1.0",
+                 Keyword.merge(route_options, opts)
+               )
+    end
+
+    rest_only = %{service | interfaces: [%{"protocol" => "rest"}]}
+
+    assert {:error, :no_trusted_native_interface} =
+             Discovery.route(rest_only, "allocation.request", "1.0", route_options)
+
+    assert {:error, :capability_not_advertised} =
+             Discovery.route(service, "allocation.request", "2.0", route_options)
+  end
+
+  test "the registered effect rejects a changed approval binding or missing subject scope" do
+    config = Map.new(Session.config())
+
+    assert %{gip_submit: %{side_effect: :idempotent, partition: [:subject]}} =
+             Package.effects(config)
+
+    input = %{
+      request_ref: "prepared",
+      input: %{"unit_ref" => "sample-unit"},
+      expires_at: "2030-06-01T12:00:00Z"
+    }
+
+    assert {:ok, args} = Tool.prepare(:submit, input, %{config: config})
+    assert {:error, :invalid_request_ref} = Tool.prepare(:observe, %{request_ref: 123}, %{})
+
+    for binding <- [config, %{config | purpose: "different-purpose"}] do
+      assert {:error, :definitive_no_effect, :missing_execution_scope} =
+               Tool.execute_effect(:submit, args, %{effect_config: binding})
+    end
   end
 
   test "a repeated approved proposal resolves to the same GIP request and effect", c do
@@ -297,47 +342,6 @@ defmodule SpectreGIP.IntegrationTest do
       %{"request_ref" => ref, "input" => %{"unit_ref" => unit}},
       @expiry
     )
-  end
-
-  defp import_service(interfaces) do
-    card = Card.build(Example.Service, interfaces: interfaces)
-
-    docs =
-      Map.new(Example.Service.schemas(), &{&1["$id"], &1})
-      |> Map.put(@beta <> Card.path(), card)
-      |> Map.put(@beta <> "/.well-known/gip-manifest", Example.Service.manifest())
-
-    get = fn url ->
-      case Map.fetch(docs, url) do
-        {:ok, doc} -> {:ok, JSON.encode!(doc)}
-        :error -> {:error, :unpublished}
-      end
-    end
-
-    assert {:ok, service} = Discovery.fetch(@beta, expected_identity: @beta, get: get)
-    service
-  end
-
-  defp secure_carrier(gateway) do
-    certificate_options = [digest: :sha256, key: {:rsa, 2048, 65_537}]
-    root = :public_key.pkix_test_root_cert(~c"Spectre GIP test CA", certificate_options)
-    san = {:Extension, {2, 5, 29, 17}, false, [{:iPAddress, <<127, 0, 0, 1>>}]}
-
-    certificate =
-      :public_key.pkix_test_data(%{root: root, peer: [extensions: [san]] ++ certificate_options})
-
-    listener =
-      start_supervised!(
-        {ExGIP.HTTP,
-         gateway: gateway,
-         scheme: :https,
-         thousand_island_options: [
-           transport_options: [cert: certificate[:cert], key: certificate[:key]]
-         ]}
-      )
-
-    {:ok, {{127, 0, 0, 1}, port}} = ExGIP.HTTP.address(listener)
-    {"127.0.0.1:#{port}", root.cert}
   end
 
   defp gateway(options, id \\ nil) do

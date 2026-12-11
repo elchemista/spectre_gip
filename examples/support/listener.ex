@@ -47,7 +47,12 @@ defmodule SpectreGIP.Demo.Listener do
   def call(conn, gateway), do: ExGIP.Plug.call(conn, gateway)
 
   defp published_document(_conn, "/.well-known/gip-service.json") do
-    Card.build(Service, manifest: @manifest, interfaces: [gip_interface()])
+    interfaces = [
+      %{"protocol" => "gip", "transport" => "https", "url" => "/gip"},
+      %{"protocol" => "gip", "transport" => "websocket", "url" => "/gip/ws"}
+    ]
+
+    Card.build(Service, manifest: @manifest, interfaces: interfaces)
   end
 
   defp published_document(conn, @manifest) do
@@ -72,8 +77,6 @@ defmodule SpectreGIP.Demo.Listener do
 
   # The sample uses a temporary TCP port. Serve each contract on that same origin.
   defp to_loopback(conn, url), do: "https://127.0.0.1:#{conn.port}" <> URI.parse(url).path
-
-  defp gip_interface, do: %{"protocol" => "gip", "transport" => "https", "url" => "/gip"}
 
   defp send_document(conn, document) do
     conn
