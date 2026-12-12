@@ -139,7 +139,9 @@ call_tool(ctx, {:gip, :observe}, %{request_ref: "allocation-57"}, on_result: :ob
 | `received` | Beta registered the proposal | Save the local reference and observe it again later |
 | `awaiting_approval` or `needs_information` | Beta is waiting for consent or evidence | Give Beta time or follow its evidence procedure |
 | `completed` | Beta ran the job and supplied a verified result | Read `output` and continue the agent's work |
-| An ambiguous delivery | The local transport lost its reply | Observe the same reference or retry the original proposal |
+| An ambiguous delivery | The local transport lost its reply | Observe the original reference and reconcile the existing Attempt |
+| `uncertain` | Beta has released an effect and is awaiting proof | Wait for Beta to reconcile the provider result |
+| `declined` | Beta declined the business request | Report the refusal even if Alpha verified delivery |
 
 ## Verify the library and example
 
@@ -160,14 +162,29 @@ Credo checks the library, tests and example source for style, complexity and com
 
 ## Recovering a submission
 
-After a lost acknowledgement, locate the ambiguous Outcome with
-`Spectre.Server.gam_view(server)`. The root consumer can call
+After a lost acknowledgement, keep the original request reference. Use
+`Spectre.Server.gam_inspect(server, interaction: interaction_id)` to read
+the interaction's records, following the cursor through every page. Group
+Outcomes by Attempt. A historical ambiguous Outcome may already have a
+definitive successor. For an unresolved Attempt, the root consumer can call
 `Spectre.GAM.reconcile(server, outcome.attempt_ref)`. The adapter rebuilds the
 original request from frozen material and asks ExGIP for a verified receipt.
 A verified event proves submission, including a request subsequently declined
 by the recipient. Continue observing the remote handle for its business result.
 A lookup with no proof leaves the Attempt uncertain. The independent reviewer
 decides disposition of the original Duty.
+
+**Keep recovery separate from submission.** Repeating `reconcile/2` returns
+the existing definitive Outcome. Approving `:submit` again can consume the
+proposal budget again, even if GIP deduplicates the wire request. For example,
+two approvals of the same €60 proposal can exhaust a €120 proposal budget
+while the recipient stores only one request.
+
+Choose a terminal retention period on both gateways longer than the expected
+outage and catch-up time. ExGIP retains terminal transcripts for 24 hours by
+default. After pruning, the retained key prevents duplicate processing but
+cannot supply missing evidence. If the receipt is unavailable, keep the
+obligation open for review and consult the provider's records.
 
 The integration test stops the root after the acknowledgement is lost,
 reopens its disk store, looks up the receipt twice, verifies there is only one

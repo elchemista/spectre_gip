@@ -9,8 +9,8 @@ defmodule SpectreGIP.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       dialyzer: [plt_add_apps: [:mnesia]],
       deps: [
-        source(:ex_gip, "SPECTRE_GIP_EX_GIP_PATH", "da5984fcef92af12380d3ca6887c32db4bcc99b4"),
-        source(:spectre, "SPECTRE_PATH", "fdc0dac2f89541899b8a1aac6176cf2030402173"),
+        source(:ex_gip, "SPECTRE_GIP_EX_GIP_PATH", "9fa2a6e5a1ce2a3bd79d4f18be137ab74166c466"),
+        source(:spectre, "SPECTRE_PATH", "a028dcdd5ff5d5b3cc94a65fdb35ea91642040fa"),
         {:exqlite, "~> 0.43.0", only: :test},
         {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
         {:dialyxir, "~> 1.4", only: :dev, runtime: false}
